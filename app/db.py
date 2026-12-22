@@ -10,6 +10,11 @@ log = logging.getLogger("tomato.db")
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 
 
+async def _keep_session(conn: asyncpg.Connection) -> None:
+    """Skip asyncpg's RESET round trip on release: no session state is ever set
+    (locks and settings are all transaction-scoped)."""
+
+
 async def _init_connection(conn: asyncpg.Connection) -> None:
     await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 
@@ -23,7 +28,8 @@ class Database:
         for attempt in range(1, attempts + 1):
             try:
                 pool = await asyncpg.create_pool(
-                    dsn, min_size=1, max_size=max_size, init=_init_connection, command_timeout=15
+                    dsn, min_size=1, max_size=max_size, init=_init_connection, command_timeout=15,
+                    reset=_keep_session,
                 )
                 return cls(pool)
             except (OSError, asyncpg.PostgresError) as exc:  # database still booting

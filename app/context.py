@@ -25,7 +25,8 @@ class Context:
     hub: "EventHub | None" = None
 
 
-def get_ctx(request: Request) -> Context:
+# async so FastAPI calls it inline instead of hopping through the thread pool
+async def get_ctx(request: Request) -> Context:
     return request.app.state.ctx
 
 

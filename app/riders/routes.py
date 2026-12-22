@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api/riders", tags=["riders"], responses=ERROR_RESPON
 rider_or_admin = require_roles("rider", "admin")
 
 
-def own_rider(rider_id: str, user: Principal = Depends(rider_or_admin)) -> Principal:
+async def own_rider(rider_id: str, user: Principal = Depends(rider_or_admin)) -> Principal:
     if user.role == "rider" and user.id != rider_id:
         raise AppError(403, "FORBIDDEN", "Riders can only act for themselves")
     return user
