@@ -15,8 +15,8 @@ class ItemIn(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=100)
     item_id: str | None = Field(None, min_length=1, max_length=100)
     quantity: int = Field(1, ge=1, le=100, validation_alias=AliasChoices("quantity", "qty"))
-    price: Decimal = Field(
-        Decimal("100"), gt=0, le=100000, decimal_places=2,
+    price: Decimal | None = Field(
+        None, gt=0, le=100000, decimal_places=2,
         validation_alias=AliasChoices("price", "unit_price"),
     )
 
@@ -47,7 +47,7 @@ class CreateOrderIn(BaseModel):
     total: Decimal | None = Field(
         None, gt=0, le=1_000_000, decimal_places=2,
         validation_alias=AliasChoices("total", "amount"),
-        description="Only used when no items are sent; otherwise the server computes it.",
+        description="Used when the items carry no prices; otherwise the server adds up the items.",
     )
     delivery_location: LatLng | None = Field(
         None,

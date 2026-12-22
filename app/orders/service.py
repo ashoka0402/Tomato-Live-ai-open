@@ -27,6 +27,8 @@ from app.orders.state_machine import (
 )
 from app.security import Principal
 
+DEFAULT_ITEM_PRICE = Decimal(100)
+
 _TIMESTAMP_COLUMN = {
     ACCEPTED: "accepted_at",
     READY: "ready_at",
@@ -119,12 +121,13 @@ async def create_order(ctx: Context, customer_id: str, key: str, body: CreateOrd
         else:
             raise AppError(422, "DELIVERY_LOCATION_REQUIRED", "Send delivery_location {lat, lng}")
 
-        if body.items:
-            total = sum((i.price * i.quantity for i in body.items), Decimal(0))
-            items = [{"name": i.name or i.item_id, "item_id": i.item_id, "quantity": i.quantity,
-                      "price": _money(i.price)} for i in body.items]
-        else:
-            total, items = body.total, []
+        lines = body.items or []
+        items = [{"name": i.name or i.item_id, "item_id": i.item_id, "quantity": i.quantity,
+                  "price": None if i.price is None else _money(i.price)} for i in lines]
+        if body.total is not None and all(i.price is None for i in lines):
+            total = body.total
+        else:  # there is no menu service, so an unpriced item costs the flat default
+            total = sum(((i.price or DEFAULT_ITEM_PRICE) * i.quantity for i in lines), Decimal(0))
 
         trip_km = haversine_km(restaurant["lat"], restaurant["lng"], drop_lat, drop_lng)
         # Promise = prep + 8 min to find a rider and reach the kitchen + the ride + 5 min slack.

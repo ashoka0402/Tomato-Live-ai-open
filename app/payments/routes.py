@@ -10,6 +10,23 @@ from app.payments.signature import verify
 
 router = APIRouter(prefix="/api/payments", tags=["payments"], responses=ERROR_RESPONSES)
 
+
+def _inline_schema(model: type[BaseModel]) -> dict:
+    """The handler parses the raw bytes itself (they are what was signed), so the request
+    body is described to OpenAPI by hand, with nested models inlined."""
+    schema = model.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def inline(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return inline(definitions[node["$ref"].rsplit("/", 1)[-1]])
+            return {key: inline(value) for key, value in node.items()}
+        return [inline(value) for value in node] if isinstance(node, list) else node
+
+    return inline(schema)
+
+
 MAX_BODY = 64 * 1024
 
 
@@ -28,7 +45,7 @@ class WebhookOut(BaseModel):
         "requestBody": {
             "required": True,
             "content": {"application/json": {
-                "schema": PaymentEvent.model_json_schema(ref_template="#/components/schemas/{model}"),
+                "schema": _inline_schema(PaymentEvent),
                 "example": {"id": "evt_123", "type": "payment.succeeded",
                             "data": {"order_id": "ord_...", "amount": 440}},
             }},
