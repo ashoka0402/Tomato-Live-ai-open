@@ -12,6 +12,7 @@ from app.context import Context, Ctx
 from app.db import Database
 from app.errors import register_error_handlers
 from app.evalhooks.routes import router as eval_router
+from app.orders.routes import router as orders_router
 from app.redis_client import create_redis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -53,6 +54,7 @@ def create_app() -> FastAPI:
     register_error_handlers(app)
 
     app.include_router(auth_router)
+    app.include_router(orders_router)
     if s.eval_hooks_enabled:
         app.include_router(eval_router)
 
