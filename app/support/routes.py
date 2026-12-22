@@ -3,6 +3,7 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from app.context import Ctx
 from app.errors import ERROR_RESPONSES
+from app.ratelimit import SUPPORT, rate_limit
 from app.security import Principal, require_roles
 from app.support.agent import answer
 from app.support.tools import SupportTools
@@ -35,6 +36,7 @@ class AskOut(BaseModel):
     tool_calls: list[dict]
 
 
-@router.post("/ask", response_model=AskOut, summary="'Where is my order?' / 'Why is it late?'")
+@router.post("/ask", response_model=AskOut, summary="'Where is my order?' / 'Why is it late?'",
+             dependencies=[rate_limit(SUPPORT)])
 async def ask(body: AskIn, ctx: Ctx, user: Principal = Depends(require_roles("customer", "admin"))):
     return await answer(ctx, SupportTools(ctx, user), body.question, body.order_id)

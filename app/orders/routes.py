@@ -4,13 +4,15 @@ from app.context import Ctx
 from app.errors import ERROR_RESPONSES, AppError
 from app.orders import service
 from app.orders.schemas import CreateOrderIn, OrderListOut, OrderOut, StatusIn
+from app.ratelimit import ORDERS, rate_limit
 from app.security import Principal, current_user, require_roles
 from app.tracking.events import eta_for
 
 router = APIRouter(prefix="/api/orders", tags=["orders"], responses=ERROR_RESPONSES)
 
 
-@router.post("", response_model=OrderOut, status_code=201, summary="Place an order (idempotent)")
+@router.post("", response_model=OrderOut, status_code=201, summary="Place an order (idempotent)",
+             dependencies=[rate_limit(ORDERS)])
 async def create_order(
     body: CreateOrderIn,
     response: Response,

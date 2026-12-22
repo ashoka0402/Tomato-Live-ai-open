@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 from app.context import Context, Ctx
 from app.errors import ERROR_RESPONSES, AppError
 from app.ids import new_id
+from app.ratelimit import AUTH, rate_limit
 from app.security import Principal, create_token, current_user, hash_password, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["auth"], responses=ERROR_RESPONSES)
@@ -79,7 +80,8 @@ async def seed_admin(ctx: Context) -> None:
             pass  # another instance created it first
 
 
-@router.post("/register", response_model=AuthOut, status_code=201, summary="Create an account")
+@router.post("/register", response_model=AuthOut, status_code=201, summary="Create an account",
+             dependencies=[rate_limit(AUTH)])
 async def register(body: RegisterIn, ctx: Ctx):
     user = await create_user(
         ctx, body.role, body.name, body.email, body.password, body.lat, body.lng, body.capacity
@@ -87,7 +89,8 @@ async def register(body: RegisterIn, ctx: Ctx):
     return AuthOut(token=create_token(user.id, user.role), user=user)
 
 
-@router.post("/login", response_model=AuthOut, summary="Exchange email + password for a JWT")
+@router.post("/login", response_model=AuthOut, summary="Exchange email + password for a JWT",
+             dependencies=[rate_limit(AUTH)])
 async def login(body: LoginIn, ctx: Ctx):
     row = await ctx.db.fetchrow(
         "SELECT id, role, name, email, password_hash FROM users WHERE email = $1", body.email.lower()
