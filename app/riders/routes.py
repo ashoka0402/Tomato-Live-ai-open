@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from pydantic import AliasChoices, BaseModel, Field
 
 from app.context import Ctx
+from app.dispatch.service import kick_waiting
 from app.errors import ERROR_RESPONSES, AppError
 from app.security import Principal, require_roles
 
@@ -29,7 +30,9 @@ class PingOut(BaseModel):
 
 @router.post("/{rider_id}/location", response_model=PingOut, summary="GPS ping (send every 5 s)")
 async def ping(rider_id: str, body: PingIn, ctx: Ctx, _: Principal = Depends(own_rider)):
-    came_online, orders = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
+    came_online, _orders = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
+    if came_online:
+        await kick_waiting(ctx)
     return PingOut()
 
 

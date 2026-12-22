@@ -3,6 +3,7 @@
 from app.config import Settings, get_settings
 from app.context import Context
 from app.db import Database
+from app.dispatch.queue import JobQueue
 from app.redis_client import create_redis
 from app.riders.locations import LocationStore
 
@@ -13,7 +14,8 @@ async def build_context(settings: Settings | None = None) -> Context:
     await db.migrate()
     r = create_redis(s.redis_url, s.redis_max_connections)
     await r.ping()
-    return Context(settings=s, db=db, redis=r, locations=LocationStore(r, s.rider_offline_seconds))
+    return Context(settings=s, db=db, redis=r, locations=LocationStore(r, s.rider_offline_seconds),
+                   queue=JobQueue(r))
 
 
 async def close_context(ctx: Context) -> None:

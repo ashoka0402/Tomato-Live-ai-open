@@ -10,6 +10,7 @@ from app.auth.routes import seed_admin
 from app.bootstrap import build_context, close_context
 from app.config import get_settings
 from app.context import Ctx
+from app.dispatch.routes import router as dispatch_router
 from app.errors import register_error_handlers
 from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
@@ -32,7 +33,7 @@ async def lifespan(app: FastAPI):
     await seed_admin(ctx)
     worker = Worker(ctx) if ctx.settings.run_worker else None
     if worker:
-        worker.start()
+        await worker.start()
     try:
         yield
     finally:
@@ -56,6 +57,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(orders_router)
     app.include_router(riders_router)
+    app.include_router(dispatch_router)
     if s.eval_hooks_enabled:
         app.include_router(eval_router)
 
