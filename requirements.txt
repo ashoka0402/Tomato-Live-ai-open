@@ -1,0 +1,9 @@
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+asyncpg==0.32.0
+redis==8.2.1
+PyJWT==2.15.1
+argon2-cffi==25.1.0
+httpx==0.29.0
