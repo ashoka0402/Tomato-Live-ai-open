@@ -52,6 +52,10 @@ async def test_rules_answers_match_real_status(world):
     assert why["delay"]["code"] == "ON_TIME" and "isn't running late" in why["answer"]
     assert {c["name"] for c in why["tool_calls"]} >= {"get_order", "get_delay_analysis"}
 
+    newer = await w.placed_and_paid(customer=mine)
+    assert (await ask(w, mine, "where is it?"))["order_id"] == newer["id"]  # latest active by default
+    assert (await ask(w, mine, "where is it?", orderId=order["id"]))["order_id"] == order["id"]
+
     snoop = await ask(w, other, f"where is {order['id']}?")
     assert snoop["status"] is None and snoop["order_id"] is None
 

@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/support", tags=["support"], responses=ERROR_RESP
 class AskIn(BaseModel):
     question: str = Field(min_length=2, max_length=1000,
                           validation_alias=AliasChoices("question", "message", "query"))
-    order_id: str | None = Field(None, max_length=64,
+    order_id: str | None = Field(None, max_length=64, validation_alias=AliasChoices("order_id", "orderId"),
                                  description="Defaults to your latest active order")
 
 
