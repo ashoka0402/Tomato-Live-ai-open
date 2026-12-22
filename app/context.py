@@ -9,6 +9,7 @@ from app.db import Database
 
 if TYPE_CHECKING:
     from app.dispatch.queue import JobQueue
+    from app.riders.locations import LocationStore
     from app.tracking.hub import EventHub
 
 
@@ -19,6 +20,7 @@ class Context:
     settings: Settings
     db: Database
     redis: redis.Redis
+    locations: "LocationStore"
     queue: "JobQueue | None" = None
     hub: "EventHub | None" = None
 

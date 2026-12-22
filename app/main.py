@@ -7,13 +7,14 @@ from fastapi.responses import JSONResponse
 
 from app.auth.routes import router as auth_router
 from app.auth.routes import seed_admin
+from app.bootstrap import build_context, close_context
 from app.config import get_settings
-from app.context import Context, Ctx
-from app.db import Database
+from app.context import Ctx
 from app.errors import register_error_handlers
 from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
-from app.redis_client import create_redis
+from app.riders.routes import router as riders_router
+from app.worker import Worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -26,19 +27,18 @@ Order dispatch and live tracking.
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    s = get_settings()
-    db = await Database.connect(s.database_url, s.db_pool_max)
-    await db.migrate()
-    r = create_redis(s.redis_url, s.redis_max_connections)
-    await r.ping()
-    ctx = Context(settings=s, db=db, redis=r)
+    ctx = await build_context()
     app.state.ctx = ctx
     await seed_admin(ctx)
+    worker = Worker(ctx) if ctx.settings.run_worker else None
+    if worker:
+        worker.start()
     try:
         yield
     finally:
-        await r.aclose()
-        await db.close()
+        if worker:
+            await worker.stop()
+        await close_context(ctx)
 
 
 def create_app() -> FastAPI:
@@ -55,6 +55,7 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router)
     app.include_router(orders_router)
+    app.include_router(riders_router)
     if s.eval_hooks_enabled:
         app.include_router(eval_router)
 
