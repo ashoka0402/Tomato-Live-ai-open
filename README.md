@@ -4,6 +4,25 @@ Order dispatch and live tracking backend: order API, queue-driven dispatch, ride
 
 Interactive API docs are served at `/docs`.
 
+[![Backend correctness](https://github.com/ashoka0402/Tomato-Live-ai-open/actions/workflows/ci.yml/badge.svg)](https://github.com/ashoka0402/Tomato-Live-ai-open/actions/workflows/ci.yml)
+
+## Evaluation at a glance
+
+**300/300 orders delivered · 100 riders · 0.99 s p95 assignment latency · zero double assignments, capacity violations, duplicate orders or server errors.**
+
+| Verified result | Measurement |
+|---|---:|
+| Integration + standalone regression tests | **40/40 passed** (36 + 4) |
+| End-to-end evaluator-style simulation | **PASS** — 300 orders, 100 riders, 120 s arrival window |
+| Assignment latency, p50 / p95 | **0.67 s / 0.99 s** |
+| Payment webhook replays rejected | **20/20** |
+| Research-inspired route optimization | **4.55% lower modeled distance** over 1,000 seeded two-order routes |
+| Database safety invariants | **PASS** — no load/reservation drift or multiple accepted offers |
+
+**Evidence:** [Full passing CI and simulator logs](https://github.com/ashoka0402/Tomato-Live-ai-open/actions/runs/50990611672) · [Evaluated commit](https://github.com/ashoka0402/Tomato-Live-ai-open/commit/d2afb7d867c648a6c52bb9ea4d574702365d1d3f) · [Evaluation workflow](.github/workflows/ci.yml)
+
+Measured on a GitHub Actions runner with real PostgreSQL 17 and Redis 7, using simulated riders and orders, not on Render or with real-world traffic. Detailed definitions, coverage and reproduction steps are below.
+
 ## What is covered
 
 | Requirement | Code |
@@ -209,14 +228,85 @@ python scripts/simulate.py --orders 300 --duration 120
 
 The tests run the real server against real Postgres and Redis, including the dispatch races (parallel accepts, concurrent dispatch jobs, accept against expiry). [GitHub Actions](https://github.com/ashoka0402/Tomato-Live-ai-open/actions) runs the suite and the 300-order/100-rider scenario on main (orders arrive over 120 seconds, with an additional drain window). The simulator drives the public API only and needs `EVAL_HOOKS_ENABLED=true`.
 
-Pre-upgrade baseline reported by the original implementation (not rerun after the hardening changes): 100 riders and 300 orders arriving over 2 minutes, simulator and server on one 2-core machine:
+### Verified end-to-end evaluation — 22 December 2026
 
-| Run | Delivered | Double assignments | 5xx | `READY` to assigned, p50 / p95 |
-|---|---|---|---|---|
-| Unrestricted | 300/300 | 0 | 0 | 0.6 s / 1.0 s |
-| API process capped at 0.1 CPU, riders polling every 2 s | 300/300 | 0 | 0 | 3.3 s / 6.9 s |
+The [passing CI run](https://github.com/ashoka0402/Tomato-Live-ai-open/actions/runs/50990611672) ran the actual backend, PostgreSQL 17, Redis 7, separate test/benchmark databases, and the HTTP simulator with seed 42. Orders were generated over **120 seconds**; the entire run (including the delivery drain window) took **173 seconds**.
 
-The capped run imitates the CPU of Render's free web service. It did not cap Postgres or Redis, and it is not a measurement on Render.
+| Metric | Observed result |
+|---|---:|
+| Riders | 100 |
+| Orders created / assigned / delivered | 300 / 300 / 300 |
+| Delivery completion | 100% |
+| Total elapsed time (including drain) | 173 s |
+| Rider location pings processed | 3,500 |
+| Simulator READY → assigned latency, p50 | 0.67 s |
+| Simulator READY → assigned latency, p95 | 0.99 s |
+| Database READY → assigned latency, p50 / p95 | 0.662 s / 0.979 s |
+| Double assignments | **0** |
+| Riders exceeding capacity | **0** |
+| Retried order creates | 26 |
+| Duplicate orders after retries | **0** |
+| Signed webhook replay attempts rejected | 20/20 |
+| HTTP 5xx errors | **0** |
+| Orders delivered within modeled promise | 300/300 |
+| Accepted rider-offer responses (includes retries) | 600 |
+| Offers deliberately left to expire | 4 |
+| Rate-limited requests | 0 |
+| Database invariant checks | **PASS** |
+| Savings-qualified batches in this load scenario | 0 |
+
+```json
+{
+  "ok": true,
+  "riders_with_reservation_drift": [],
+  "riders_over_capacity": [],
+  "orders_with_multiple_accepts": [],
+  "riders_with_load_drift": []
+}
+```
+
+The invariant response above comes directly from `GET /api/admin/invariants` after the simulator run. The latency values are two independent measurements: the simulator measures client-observed time, whereas the database measures the stored READY-to-assigned timestamp difference. On-time delivery is relative to the service's modeled promise, not an independently validated real-world SLA.
+
+**Scope:** this is a synthetic, accelerated-delivery scenario, not a claim that physical delivery takes 173 seconds, that all 300 orders completed within the arrival window, or that performance is identical on Render's free tier. No savings-qualified batches occurred in this bulk workload; a dedicated integration test separately verifies that two nearby orders share one rider and route. The route algorithm benchmark below measures modeled distance reduction, not fleet-wide fuel savings.
+
+### Evaluation coverage
+
+All **36 integration tests and four standalone regression tests passed** in the same CI run.
+
+| Requirement | What the automated tests verify | Evidence |
+|---|---|---|
+| M1 — API, auth, roles | Auth, role/ownership checks, validation, error envelope, rate limiting, OpenAPI and eval-hook response shapes | [Auth](tests/test_auth.py), [contract](tests/test_contract.py) |
+| M2 — State machine and idempotency | Legal transitions, payment gate, cancellation and concurrent request retries | [Order tests](tests/test_orders.py) |
+| M3 — Location | Offline riders excluded; live location and ETA updates; offline notification | [Dispatch](tests/test_dispatch.py), [tracking](tests/test_tracking.py) |
+| M4 — Concurrent dispatch | Parallel dispatch jobs, duplicate accepts, accept-vs-expiry races, reservation release and capacity safety | [Dispatch race tests](tests/test_dispatch.py) |
+| M5 — Live tracking | SSE events, private streams, unauthorized rider denial and stale state protection | [Tracking tests](tests/test_tracking.py) |
+| M6 — Payment security | Invalid signatures, amount mismatch, replay rejection, duplicate provider retries and event ID conflicts | [Payment tests](tests/test_payments.py) |
+| M7 — Grounded AI support | Deterministic answers, delay classification, authenticated ops access and rejection of untrusted model facts (mock model) | [Support evals](tests/test_support.py) |
+| G1/G2 — Engineering | Regression suite plus 100-rider/300-order stress test with database invariant checks | [CI workflow](.github/workflows/ci.yml), [simulator](scripts/simulate.py) |
+| Bonus | Shared-route batching, surge radius widening, token bucket and exact-route optimization | [Dispatch tests](tests/test_dispatch.py), [routing tests](unit_tests/test_policy.py) |
+
+The tests are project-owned evaluations, not an official judge score. The optional external LLM provider is mocked during the support integration tests. Common support requests take the no-model path.
+
+### Reproduce the evaluation
+
+Run on a disposable test deployment (never on production customer data):
+
+```bash
+python -m unittest discover -s unit_tests -v
+pytest -q
+python -m scripts.benchmark_policy --samples 1000 --seed 42
+python scripts/simulate.py --base-url http://127.0.0.1:8000 \\
+  --riders 100 --orders 300 --duration 120 --seed 42 --max-wait 120
+```
+
+Use an admin JWT to inspect measured metrics and invariants. The test suite requires `TEST_DATABASE_URL` and `TEST_REDIS_URL` as shown above; the simulator requires a running API with the evaluator hook enabled.
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/metrics?minutes=60"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/invariants"
+```
+
+For the focused batching walkthrough, run `pytest -q tests/test_dispatch.py -k batches_two_nearby_drops_onto_one_route` against the test database. This demonstrates the shared route even when the general load scenario does not trigger savings-qualified batching.
 
 Riders from an earlier run stay "online" for 60 s after it stops. Start a second run sooner and some offers go to them and time out.
 
@@ -248,7 +338,14 @@ python -m unittest discover -s unit_tests -v
 python -m scripts.benchmark_policy --samples 1000 --seed 42
 ```
 
-The seeded synthetic benchmark compares the former nearest-feasible-stop greedy route with exact feasible sequences for two orders (independent kitchens to exercise diverse routes). Our local run measured 12,673.33 km vs 12,096.60 km **modeled distance**, a **4.55% reduction**, with 431/1,000 cases improved. This is a route-planner experiment, not live courier mileage or a claim of equivalent fleet-wide savings. The real batching policy is more conservative, restricted to same-kitchen candidates and delivery-delay bounds. Run the API simulator separately to measure the actual end-to-end dispatch system.
+The seeded synthetic benchmark compares the former nearest-feasible-stop greedy route with exact feasible sequences for two orders (independent kitchens to exercise diverse routes). The [CI benchmark](https://github.com/ashoka0402/Tomato-Live-ai-open/actions/runs/50990611672) reproduced the local results:
+
+| Routing metric (1,000 scenarios, seed 42) | Greedy baseline | Optimized exact route | Difference |
+|---|---:|---:|---:|
+| Total modeled distance | 12,673.33 km | 12,096.60 km | **−576.73 km (4.55%)** |
+| Routes with a meaningful distance improvement | — | 431/1,000 | 43.1% |
+
+This is a route-planner experiment, not live courier mileage or a claim of equivalent fleet-wide savings. The real batching policy is more conservative, restricted to same-kitchen candidates and delivery-delay bounds. Run the API simulator separately to measure the actual end-to-end dispatch system.
 
 Admin `GET /api/admin/metrics?minutes=60` reports assignment p50/p95, delivery counts, on-time deliveries, accepted batching offers and *estimated* avoided kilometers. `GET /api/admin/invariants` checks active-load and reservation consistency, unique accepted offers and capacity.
 
