@@ -61,3 +61,25 @@ async def test_tracking_is_private(world):
     r = await w.api.get(f"/api/orders/{order['id']}/track", headers=auth(w.customers[1]))
     assert r.status_code == 403
     assert (await w.api.get(f"/api/orders/{order['id']}/track")).status_code == 401
+
+
+async def test_subscriber_is_told_when_the_rider_goes_silent(world):
+    w = await world(riders=1)
+    rider, customer = w.riders[0], w.customers[0]
+    await w.ping(rider, 100)
+    order = await w.ready_order()
+    offer = await w.wait_offer(rider, order["id"])
+    await w.accept(rider, offer["offer_id"])
+
+    events, ready = [], asyncio.Event()
+    listener = asyncio.create_task(
+        read_events(w.api, f"/api/orders/{order['id']}/track", auth(customer), events, ready))
+    await asyncio.wait_for(ready.wait(), 5)
+    for _ in range(100):  # offline threshold is 3 s in tests
+        if any(name == "rider_offline" for name, _ in events):
+            break
+        await asyncio.sleep(0.1)
+    listener.cancel()
+    assert any(name == "rider_offline" for name, _ in events), [name for name, _ in events]
+    status = await w.api.get(f"/api/riders/{rider['id']}", headers=auth(rider))
+    assert status.json()["online"] is False

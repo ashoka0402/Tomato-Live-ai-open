@@ -5,7 +5,7 @@ import json
 from datetime import UTC, datetime
 
 from app.context import Context
-from app.orders.state_machine import PICKED_UP, READY
+from app.orders.state_machine import PICKED_UP, READY, TERMINAL
 from app.tracking.eta import (
     RouteOrder,
     SpeedModel,
@@ -15,6 +15,7 @@ from app.tracking.eta import (
 )
 
 TRACK_TTL = 86400
+FINISHED_TRACK_TTL = 300  # keep Redis small (free tier: 25 MB)
 
 
 def channel(order_id: str) -> str:
@@ -46,7 +47,7 @@ def _track_fields(o) -> dict:
 async def cache_order(ctx: Context, order) -> None:
     pipe = ctx.redis.pipeline(transaction=False)
     pipe.hset(track_key(order["id"]), mapping=_track_fields(order))
-    pipe.expire(track_key(order["id"]), TRACK_TTL)
+    pipe.expire(track_key(order["id"]), FINISHED_TRACK_TTL if order["status"] in TERMINAL else TRACK_TTL)
     await pipe.execute()
 
 

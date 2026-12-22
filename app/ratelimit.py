@@ -52,8 +52,12 @@ def rate_limit(limit: Limit):
     ) -> None:
         if not ctx.settings.rate_limit_enabled:
             return
-        identity = decode_token(creds.credentials).id if creds else None
-        identity = identity or (request.client.host if request.client else "unknown")
+        identity = request.client.host if request.client else "unknown"
+        if creds:
+            try:
+                identity = decode_token(creds.credentials).id
+            except AppError:
+                pass  # a stale token must not block login; protected routes reject it themselves
         allowed, retry_after = await ctx.redis.eval(
             _TOKEN_BUCKET, 1, f"ratelimit:{limit.name}:{identity}", limit.per_second, limit.burst
         )

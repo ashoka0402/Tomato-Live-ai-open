@@ -180,3 +180,19 @@ async def test_batches_two_nearby_drops_onto_one_route(world):
     third = await w.ready_order()
     await w.wait_offer(other, third["id"])  # the batched rider is now full
     await assert_invariants(w)
+
+
+async def test_surge_widens_the_search_radius(world):
+    w = await world(riders=1)
+    far = w.riders[0]
+    await w.ping(far, 6500)  # outside the 5 km radius, inside the 8 km surge radius
+    await w.ready_order()
+    await asyncio.sleep(0.8)
+    assert await w.offers(far) == []  # one waiting order is not a surge
+
+    await w.ping(far, 6500)
+    await asyncio.gather(*[w.ready_order() for _ in range(5)])
+    await w.ping(far, 6500)
+    surge = await w.api.get("/api/surge", params={"lat": w.lat, "lng": w.lng}, headers=auth(far))
+    await w.wait_offer(far, within=3)
+    assert surge.status_code == 200, surge.text
