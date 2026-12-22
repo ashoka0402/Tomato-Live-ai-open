@@ -1,0 +1,55 @@
+# Render Blueprint: one free web service (API + dispatch worker), free Postgres, free Key Value.
+# Render dashboard -> New -> Blueprint -> pick this repository.
+services:
+  - type: web
+    name: tomato-live
+    runtime: python
+    plan: free # 0.1 CPU and sleeps when idle; change to 0.5c-512mb for more headroom
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: >-
+      uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+      --timeout-graceful-shutdown 10 --no-access-log
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-kv
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test # fixed by the brief so the evaluator can sign events
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: ADMIN_EMAIL
+        value: ops@tomato.live
+      - key: ADMIN_PASSWORD
+        generateValue: true # read it in the dashboard to use /api/admin/*
+      - key: DB_POOL_MAX
+        value: "10"
+      - key: LLM_API_KEY
+        sync: false # optional; without it, support answers come from the built-in rules
+      - key: LLM_BASE_URL
+        value: https://api.openai.com/v1
+      - key: LLM_MODEL
+        value: gpt-4o-mini
+
+  - type: keyvalue
+    name: tomato-kv
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction # it holds the job queue: never drop keys silently
+    ipAllowList: [] # private network only
+
+databases:
+  - name: tomato-db
+    plan: free
+    region: singapore
+    postgresMajorVersion: "17"
+    ipAllowList: [] # private network only
