@@ -14,6 +14,7 @@ from app.dispatch.routes import router as dispatch_router
 from app.errors import register_error_handlers
 from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
+from app.payments.routes import router as payments_router
 from app.riders.routes import router as riders_router
 from app.tracking.hub import EventHub
 from app.tracking.routes import router as tracking_router
@@ -61,6 +62,7 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router)
     app.include_router(orders_router)
+    app.include_router(payments_router)
     app.include_router(riders_router)
     app.include_router(dispatch_router)
     app.include_router(tracking_router)

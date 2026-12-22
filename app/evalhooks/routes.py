@@ -1,13 +1,17 @@
 """Test hooks used by the automated evaluator. Only mounted when EVAL_HOOKS_ENABLED=true."""
 
+import json
 import random
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from app.context import Ctx
-from app.errors import ERROR_RESPONSES
+from app.errors import ERROR_RESPONSES, AppError
 from app.ids import new_id
+from app.payments.routes import WebhookOut
+from app.payments.service import PaymentEvent, process_event
+from app.payments.signature import sign, verify
 from app.security import create_token
 
 router = APIRouter(prefix="/api/eval", tags=["eval hooks"], responses=ERROR_RESPONSES)
@@ -73,3 +77,21 @@ async def create_actors(body: ActorsIn, ctx: Ctx):
             [(r.id, r.capacity) for r in riders],
         )
     return ActorsOut(riders=riders, restaurants=restaurants, customers=customers)
+
+
+@router.post("/orders/{order_id}/pay", response_model=WebhookOut,
+             summary="Demo helper: send a signed payment.succeeded for an eval customer's order")
+async def simulate_payment(order_id: str, ctx: Ctx):
+    order = await ctx.db.fetchrow(
+        "SELECT o.total, u.email FROM orders o JOIN users u ON u.id = o.customer_id WHERE o.id=$1", order_id
+    )
+    if not order:
+        raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
+    if order["email"] is not None:  # real accounts must pay through the signed webhook
+        raise AppError(403, "FORBIDDEN", "Only orders from eval accounts can be paid this way")
+    body = json.dumps({"id": new_id("evt"), "type": "payment.succeeded",
+                       "data": {"order_id": order_id, "amount": float(order["total"])}}).encode()
+    s = ctx.settings
+    signature = verify(sign(s.payment_webhook_secret, body), body, s.payment_webhook_secret,
+                       s.payment_signature_tolerance_seconds)
+    return await process_event(ctx, signature, PaymentEvent.model_validate_json(body), json.loads(body))
