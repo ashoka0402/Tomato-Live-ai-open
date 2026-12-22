@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Version fences Redis tracking updates; safe migration for existing deployments.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS orders_created_at ON orders (created_at);
 CREATE INDEX IF NOT EXISTS orders_by_customer ON orders (customer_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS orders_by_restaurant ON orders (restaurant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS orders_active ON orders (status)

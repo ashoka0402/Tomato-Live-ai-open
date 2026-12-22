@@ -2,13 +2,14 @@
 
 Remaining time = travel along the rider's planned route (straight line x road factor
 at city speed) plus handling time at each stop. With two orders on board (batching),
-the route is planned greedily: nearest next stop, never a drop before its pickup.
+the route is optimized over feasible stop sequences for up to two orders.
 Before a rider is assigned, the estimate uses the remaining prep time plus a typical
 wait for a rider.
 """
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 
 from app.geo import haversine_km, travel_seconds
 from app.orders.state_machine import ACCEPTED, PICKED_UP, PLACED, READY, TERMINAL
@@ -52,6 +53,33 @@ def plan_route(start: tuple[float, float], orders: list[RouteOrder], model: Spee
             pending.append((o.id, "pickup", o.pickup))
         pending.append((o.id, "drop", o.drop))
 
+    # At most four stops for two orders, so enumerate at most 24 permutations.
+    # Prefer minimum total travel time, then earlier deliveries, deterministically.
+    if len(orders) <= 2:
+        best: list[Stop] | None = None
+        best_score = None
+        for sequence in permutations(pending):
+            picked = set(collected)
+            route: list[Stop] = []
+            position, seconds, km = start, 0.0, 0.0
+            for oid, kind, point in sequence:
+                if kind == "drop" and oid not in picked:
+                    break
+                leg_km = haversine_km(*position, *point)
+                km += leg_km * model.road_factor
+                seconds += travel_seconds(leg_km, model.speed_kmph, model.road_factor)
+                seconds += PICKUP_HANDLING_S if kind == "pickup" else DROP_HANDLING_S
+                route.append(Stop(oid, kind, point, int(round(seconds)), round(km, 3)))
+                if kind == "pickup":
+                    picked.add(oid)
+                position = point
+            else:
+                score = (seconds, sum(stop.eta_seconds for stop in route if stop.kind == "drop"))
+                if best_score is None or score < best_score:
+                    best, best_score = route, score
+        return best or []
+
+    # Bounded fallback for explicitly configured capacities above two.
     route: list[Stop] = []
     position, seconds, km = start, 0.0, 0.0
     while pending:

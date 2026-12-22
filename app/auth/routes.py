@@ -27,6 +27,8 @@ class RegisterIn(BaseModel):
 
     @model_validator(mode="after")
     def _restaurant_needs_location(self):
+        if (self.lat is None) != (self.lng is None):
+            raise ValueError("provide both lat and lng, or neither")
         if self.role == "restaurant" and (self.lat is None or self.lng is None):
             raise ValueError("restaurants must provide lat and lng")
         return self
@@ -72,8 +74,10 @@ async def seed_admin(ctx: Context) -> None:
     s = ctx.settings
     if not (s.admin_email and s.admin_password):
         return
-    exists = await ctx.db.fetchval("SELECT 1 FROM users WHERE email = $1", s.admin_email.lower())
-    if not exists:
+    role = await ctx.db.fetchval("SELECT role FROM users WHERE email = $1", s.admin_email.lower())
+    if role and role != "admin":
+        raise RuntimeError("Seed admin email is already used by a non-admin account")
+    if not role:
         try:
             await create_user(ctx, "admin", "Admin", s.admin_email, s.admin_password)
         except AppError:
@@ -83,6 +87,8 @@ async def seed_admin(ctx: Context) -> None:
 @router.post("/register", response_model=AuthOut, status_code=201, summary="Create an account",
              dependencies=[rate_limit(AUTH)])
 async def register(body: RegisterIn, ctx: Ctx):
+    if ctx.settings.admin_email and body.email.lower() == ctx.settings.admin_email.lower():
+        raise AppError(409, "EMAIL_TAKEN", "An account with this email already exists")
     user = await create_user(
         ctx, body.role, body.name, body.email, body.password, body.lat, body.lng, body.capacity
     )

@@ -54,8 +54,11 @@ class SupportTools:
     def __init__(self, ctx: Context, user: Principal):
         self.ctx, self.user = ctx, user
         self.calls: list[dict] = []  # audit trail, returned to the caller
+        self._order_cache: dict = {}  # one request, one consistent order-row snapshot
 
     async def _visible(self, order_id: str):
+        if order_id in self._order_cache:
+            return self._order_cache[order_id]
         order = await self.ctx.db.fetchrow(
             "SELECT o.*, u.name AS restaurant_name FROM orders o JOIN users u ON u.id=o.restaurant_id "
             "WHERE o.id=$1",
@@ -65,6 +68,7 @@ class SupportTools:
             return None
         if self.user.role != "admin" and order["customer_id"] != self.user.id:
             return None
+        self._order_cache[order_id] = order
         return order
 
     async def call(self, name: str, arguments: dict) -> dict:

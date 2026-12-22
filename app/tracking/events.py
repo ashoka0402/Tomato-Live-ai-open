@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime
 
 from app.context import Context
+from app.riders.locations import loc_key
 from app.orders.state_machine import PICKED_UP, READY, TERMINAL
 from app.tracking.eta import (
     RouteOrder,
@@ -16,6 +17,36 @@ from app.tracking.eta import (
 
 TRACK_TTL = 86400
 FINISHED_TRACK_TTL = 300  # keep Redis small (free tier: 25 MB)
+
+# A committed order version fences late API/worker side effects. Membership,
+# state and TTL change together; no stale assignment can re-add a cancelled order.
+_CACHE = """
+local current = tonumber(redis.call('HGET', KEYS[1], 'version') or '-1')
+local incoming = tonumber(ARGV[1])
+if incoming < current then return 0 end
+local old = redis.call('HGET', KEYS[1], 'rider_id')
+local rider, active, oid = ARGV[2], ARGV[3], ARGV[4]
+if old and old ~= '' and (old ~= rider or active == '0') then
+  redis.call('SREM', 'rider:' .. old .. ':orders', oid)
+end
+if rider ~= '' then
+  if active == '1' then redis.call('SADD', 'rider:' .. rider .. ':orders', oid)
+  else redis.call('SREM', 'rider:' .. rider .. ':orders', oid) end
+end
+redis.call('HSET', KEYS[1], unpack(ARGV, 6))
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
+return 1
+"""
+_PUBLISH = """
+if redis.call('HGET', KEYS[1], 'version') ~= ARGV[1] then return 0 end
+return redis.call('PUBLISH', KEYS[2], ARGV[2])
+"""
+
+_LOCATION_PUBLISH = """
+if redis.call('HGET', KEYS[1], 'version') ~= ARGV[1] then return 0 end
+if redis.call('HGET', KEYS[3], 'seq') ~= ARGV[3] then return 0 end
+return redis.call('PUBLISH', KEYS[2], ARGV[2])
+"""
 
 
 def channel(order_id: str) -> str:
@@ -34,6 +65,7 @@ def speed_model(ctx: Context) -> SpeedModel:
 def _track_fields(o) -> dict:
     return {
         "id": o["id"],
+        "version": o["version"],
         "status": o["status"],
         "rider_id": o["rider_id"] or "",
         "pickup_lat": o["pickup_lat"],
@@ -44,11 +76,14 @@ def _track_fields(o) -> dict:
     }
 
 
-async def cache_order(ctx: Context, order) -> None:
-    pipe = ctx.redis.pipeline(transaction=False)
-    pipe.hset(track_key(order["id"]), mapping=_track_fields(order))
-    pipe.expire(track_key(order["id"]), FINISHED_TRACK_TTL if order["status"] in TERMINAL else TRACK_TTL)
-    await pipe.execute()
+async def cache_order(ctx: Context, order) -> bool:
+    fields = _track_fields(order)
+    args = [order["version"], fields["rider_id"],
+            int(order["status"] in (READY, PICKED_UP)), order["id"],
+            FINISHED_TRACK_TTL if order["status"] in TERMINAL else TRACK_TTL]
+    for key, value in fields.items():
+        args.extend((key, value))
+    return bool(await ctx.redis.register_script(_CACHE)(keys=[track_key(order["id"])], args=args))
 
 
 async def load_tracks(ctx: Context, order_ids: list[str]) -> list[dict]:
@@ -63,7 +98,10 @@ async def load_tracks(ctx: Context, order_ids: list[str]) -> list[dict]:
         rows = await ctx.db.fetch("SELECT * FROM orders WHERE id = ANY($1::text[])", missing)
         for row in rows:
             await cache_order(ctx, row)
-        tracks = [t for t in tracks if t] + [{k: str(v) for k, v in _track_fields(r).items()} for r in rows]
+        pipe = ctx.redis.pipeline(transaction=False)
+        for row in rows:
+            pipe.hgetall(track_key(row["id"]))
+        tracks = [t for t in tracks if t] + (await pipe.execute() if rows else [])
     return [t for t in tracks if t]
 
 
@@ -84,11 +122,13 @@ async def eta_for(ctx: Context, order) -> dict | None:
     """Current ETA for an order row."""
     if order["rider_id"] and order["status"] in (READY, PICKED_UP):
         loc = await ctx.locations.last_location(order["rider_id"])
-        if loc:
+        if loc and ctx.locations.is_fresh(loc["ts"]):
             route = await rider_route(ctx, order["rider_id"], (loc["lat"], loc["lng"]))
             eta = eta_from_route(route, order["id"])
             if eta:
                 return eta
+        else:
+            return None  # a stale GPS signal cannot support a live ETA
     return eta_without_rider(
         order["status"],
         (order["pickup_lat"], order["pickup_lng"]),
@@ -109,19 +149,30 @@ async def publish(ctx: Context, order_id: str, type_: str, **data) -> None:
 
 async def publish_order(ctx: Context, order, type_: str = "status") -> None:
     """Status/assignment event, carrying the rider position and a fresh ETA."""
-    await cache_order(ctx, order)
+    if not await cache_order(ctx, order):
+        return  # a newer committed state already reached Redis
     rider_location = None
+    rider_online = None
+    location_seq = None
     if order["rider_id"]:
         loc = await ctx.locations.last_location(order["rider_id"])
+        rider_online = bool(loc and ctx.locations.is_fresh(loc["ts"]))
         if loc:
+            location_seq = loc["seq"]
             rider_location = {"lat": loc["lat"], "lng": loc["lng"]}
     eta = await eta_for(ctx, order)
-    await publish(ctx, order["id"], type_, status=order["status"], rider_id=order["rider_id"],
-                  rider_location=rider_location, eta=eta, eta_seconds=eta["seconds"] if eta else None)
+    payload = _message(order["id"], type_, {
+        "version": order["version"], "status": order["status"],
+        "payment_status": order["payment_status"], "rider_id": order["rider_id"],
+        "rider_location": rider_location, "location_seq": location_seq, "rider_online": rider_online, "eta": eta,
+        "eta_seconds": eta["seconds"] if eta else None,
+    })
+    await ctx.redis.register_script(_PUBLISH)(
+        keys=[track_key(order["id"]), channel(order["id"])], args=[order["version"], payload])
 
 
 async def publish_rider_location(ctx: Context, rider_id: str, lat: float, lng: float,
-                                 order_ids: set[str]) -> int:
+                                 order_ids: set[str], seq: int) -> int:
     """Fan a ping out to every order the rider carries, each with its own ETA."""
     if not order_ids:
         return 0
@@ -133,10 +184,13 @@ async def publish_rider_location(ctx: Context, rider_id: str, lat: float, lng: f
     pipe = ctx.redis.pipeline(transaction=False)
     for t in active:
         eta = eta_from_route(route, t["id"])
-        pipe.publish(channel(t["id"]), _message(t["id"], "location", {
+        payload = _message(t["id"], "location", {
+            "version": int(t.get("version", 0)), "location_seq": seq,
             "status": t["status"], "rider_id": rider_id, "lat": lat, "lng": lng,
-            "rider_location": {"lat": lat, "lng": lng}, "eta": eta,
+            "rider_location": {"lat": lat, "lng": lng}, "rider_online": True, "eta": eta,
             "eta_seconds": eta["seconds"] if eta else None,
-        }))
+        })
+        pipe.eval(_LOCATION_PUBLISH, 3, track_key(t["id"]), channel(t["id"]), loc_key(rider_id),
+                  t.get("version", "0"), payload, seq)
     await pipe.execute()
     return len(active)

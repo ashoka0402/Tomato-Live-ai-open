@@ -44,6 +44,7 @@ AUTH = Limit("auth", per_second=0.5, burst=20)
 ORDERS = Limit("orders", per_second=10, burst=100)
 PINGS = Limit("pings", per_second=5, burst=30)
 SUPPORT = Limit("support", per_second=0.5, burst=20)
+EVAL_ACTORS = Limit("eval_actors", per_second=1, burst=15)
 
 
 def rate_limit(limit: Limit):

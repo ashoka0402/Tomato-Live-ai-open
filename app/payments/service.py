@@ -19,7 +19,7 @@ from app.tracking import events
 
 class PaymentData(BaseModel):
     order_id: str = Field(min_length=1, max_length=64)
-    amount: Decimal = Field(ge=0)
+    amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
 
 
 class PaymentEvent(BaseModel):
@@ -48,6 +48,9 @@ async def process_event(ctx: Context, signature: str, event: PaymentEvent, paylo
             event.id, order["id"], event.type, event.data.amount, payload,
         )
         if not first_time:
+            prior = await conn.fetchrow("SELECT order_id, type, amount FROM payment_events WHERE event_id=$1", event.id)
+            if (prior["order_id"], prior["type"], prior["amount"]) != (order["id"], event.type, event.data.amount):
+                raise AppError(409, "PAYMENT_EVENT_CONFLICT", "Event id already belongs to different payment data")
             return {"received": True, "duplicate": True, "order_id": order["id"],
                     "payment_status": order["payment_status"]}
 
@@ -63,7 +66,7 @@ async def process_event(ctx: Context, signature: str, event: PaymentEvent, paylo
 
         if new_status:
             order = await conn.fetchrow(
-                "UPDATE orders SET payment_status=$2, updated_at=clock_timestamp(), "
+                "UPDATE orders SET payment_status=$2, updated_at=clock_timestamp(), version=version+1, "
                 "paid_at = CASE WHEN $2 = 'FAILED' THEN paid_at ELSE clock_timestamp() END "
                 "WHERE id=$1 RETURNING *",
                 order["id"], new_status,
@@ -72,6 +75,6 @@ async def process_event(ctx: Context, signature: str, event: PaymentEvent, paylo
                             {"payment_status": new_status, "event_id": event.id})
 
     if new_status:
-        await events.publish(ctx, order["id"], "payment", status=order["status"], payment_status=new_status)
+        await events.publish_order(ctx, order, "payment")
     return {"received": True, "duplicate": False, "order_id": order["id"],
             "payment_status": order["payment_status"]}

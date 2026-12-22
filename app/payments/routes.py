@@ -59,15 +59,18 @@ async def webhook(
         None, alias="X-Signature", description="t=<unix>,v1=<hex HMAC-SHA256(secret, '<t>.<raw body>')>"
     ),
 ):
-    raw = await request.body()
-    if len(raw) > MAX_BODY:
-        raise AppError(413, "PAYLOAD_TOO_LARGE", "Webhook body too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY:
+            raise AppError(413, "PAYLOAD_TOO_LARGE", "Webhook body too large")
+        body.extend(chunk)
+    raw = bytes(body)
     s = ctx.settings
     signature = verify(x_signature, raw, s.payment_webhook_secret, s.payment_signature_tolerance_seconds)
     try:
         payload = json.loads(raw)
         event = PaymentEvent.model_validate(payload)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         raise AppError(400, "INVALID_JSON", "Request body is not valid JSON") from None
     except ValidationError as exc:
         details = [{"field": ".".join(map(str, e["loc"])), "message": e["msg"]} for e in exc.errors()]

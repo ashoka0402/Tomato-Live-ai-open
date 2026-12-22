@@ -166,7 +166,7 @@ async def authorize_view(ctx: Context, order, user: Principal) -> None:
         if order["rider_id"] == user.id:
             return
         offered = await ctx.db.fetchval(
-            "SELECT 1 FROM offers WHERE order_id=$1 AND rider_id=$2 AND status='PENDING'",
+            "SELECT 1 FROM offers WHERE order_id=$1 AND rider_id=$2 AND status='PENDING' AND expires_at > clock_timestamp()",
             order["id"], user.id,
         )
         if offered:
@@ -216,7 +216,7 @@ async def change_status(ctx: Context, order_id: str, target: str, actor: Princip
 
         updated = await conn.fetchrow(
             f"UPDATE orders SET status=$2, {_TIMESTAMP_COLUMN[target]} = clock_timestamp(), "
-            "updated_at = clock_timestamp(), "
+            "updated_at = clock_timestamp(), version=version+1, "
             "cancel_reason = CASE WHEN $2 = 'CANCELLED' THEN $3 ELSE cancel_reason END, "
             "cancelled_by = CASE WHEN $2 = 'CANCELLED' THEN $4 ELSE cancelled_by END, "
             "payment_status = CASE WHEN $2 = 'CANCELLED' AND payment_status = 'PAID' "

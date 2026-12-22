@@ -33,8 +33,8 @@ class PingOut(BaseModel):
 @router.post("/{rider_id}/location", response_model=PingOut, summary="GPS ping (send every 5 s)",
              dependencies=[rate_limit(PINGS)])
 async def ping(rider_id: str, body: PingIn, ctx: Ctx, _: Principal = Depends(own_rider)):
-    came_online, orders = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
-    await publish_rider_location(ctx, rider_id, body.lat, body.lng, orders)
+    came_online, orders, seq = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
+    await publish_rider_location(ctx, rider_id, body.lat, body.lng, orders, seq)
     if came_online:
         await kick_waiting(ctx)
     return PingOut()

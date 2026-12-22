@@ -30,7 +30,7 @@ class AskOut(BaseModel):
     order_id: str | None
     status: str | None = Field(description="Read from the database, never from the model")
     intent: str
-    source: str = Field(description="'llm' or 'rules'")
+    source: str = Field(description="Intent source: 'llm' or 'rules'; all facts come from tools")
     delay: DelayOut | None
     eta_minutes: int | None
     tool_calls: list[dict]

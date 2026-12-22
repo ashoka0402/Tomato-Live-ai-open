@@ -13,13 +13,17 @@ at most one of each, so transactions cannot deadlock.
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from app.context import Context
 from app.errors import AppError
-from app.geo import haversine_km
+from app.geo import haversine_km, travel_seconds
+from app.dispatch.policy import insertion
+from app.tracking.eta import RouteOrder, plan_route
 from app.ids import new_id
 from app.orders.state_machine import READY
 from app.tracking import events
+from app.riders.locations import loc_key
 
 log = logging.getLogger("tomato.dispatch")
 
@@ -33,6 +37,8 @@ class Candidate:
     rider_id: str
     distance_km: float
     batched: bool = False
+    estimated_saving_km: float = 0.0
+    estimated_existing_delay_s: int = 0
 
 
 def dispatch_job(order_id: str) -> dict:
@@ -66,44 +72,89 @@ async def kick_waiting(ctx: Context, limit: int = 3) -> None:
 
 
 async def _free_riders(ctx: Context, order, radius_km: float, excluded: set[str]) -> list[Candidate]:
-    nearby = await ctx.locations.nearby(order["pickup_lat"], order["pickup_lng"], radius_km)
-    ids = [rider_id for rider_id, _ in nearby if rider_id not in excluded]
-    if not ids:
-        return []
-    rows = await ctx.db.fetch(
-        "SELECT id FROM riders WHERE id = ANY($1::text[]) AND active_load + reserved < capacity", ids
-    )
-    free = {r["id"] for r in rows}
-    return [Candidate(rider_id, km) for rider_id, km in nearby if rider_id in free]
+    # The common case reads only a small spatial shortlist. Expand if offline
+    # or busy riders occupy it; the final radius scan has no arbitrary cutoff.
+    for limit in (32, 200, None):
+        nearby, more = await ctx.locations.nearby_page(order["pickup_lat"], order["pickup_lng"], radius_km, limit)
+        ids = [rider_id for rider_id, _ in nearby if rider_id not in excluded]
+        if ids:
+            rows = await ctx.db.fetch(
+                "SELECT id FROM riders WHERE id = ANY($1::text[]) AND active_load + reserved < capacity", ids
+            )
+            free = {r["id"] for r in rows}
+            result = [Candidate(rider_id, km) for rider_id, km in nearby if rider_id in free]
+            if result:
+                return result
+        if not more:
+            break
+    return []
 
 
 async def _prefer_batch(ctx: Context, order, candidates: list[Candidate], surge: bool) -> list[Candidate]:
-    """Bonus: give the order to a rider already collecting from the same kitchen whose
-    drop-off is close, if that rider is nearly as close as the nearest one."""
+    """Select a positive-distance-saving insertion subject to pickup/ETA bounds.
+
+    Only the first 12 close riders are evaluated and at most one existing order
+    is considered per rider; cost is constant in fleet size. DB constraints still
+    decide whether an offer can actually reserve a slot.
+    """
     s = ctx.settings
     if not s.batching_enabled or not candidates:
         return candidates
-    ids = [c.rider_id for c in candidates]
+    nearest = candidates[0].distance_km
+    shortlist = [c for c in candidates[:12] if c.distance_km <= nearest + s.batch_max_extra_pickup_km]
+    ids = [c.rider_id for c in shortlist]
     rows = await ctx.db.fetch(
-        "SELECT rider_id, drop_lat, drop_lng FROM orders "
-        "WHERE rider_id = ANY($1::text[]) AND status = 'READY' AND restaurant_id = $2 "
-        "UNION ALL "
-        "SELECT f.rider_id, o.drop_lat, o.drop_lng FROM offers f JOIN orders o ON o.id = f.order_id "
-        "WHERE f.status = 'PENDING' AND f.rider_id = ANY($1::text[]) AND o.restaurant_id = $2",
+        "SELECT o.rider_id, o.id, o.status, o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng, o.promised_at "
+        "FROM orders o JOIN riders r ON r.id=o.rider_id "
+        "WHERE o.rider_id = ANY($1::text[]) AND o.status='READY' AND o.restaurant_id=$2 "
+        "AND r.active_load + r.reserved = 1 "
+        "UNION ALL SELECT f.rider_id, o.id, o.status, o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng, o.promised_at "
+        "FROM offers f JOIN orders o ON o.id=f.order_id JOIN riders r ON r.id=f.rider_id "
+        "WHERE f.status='PENDING' AND f.expires_at > clock_timestamp() AND o.status='READY' "
+        "AND f.rider_id = ANY($1::text[]) AND o.restaurant_id=$2 AND r.active_load + r.reserved = 1",
         ids, order["restaurant_id"],
     )
-    drop_radius = s.batch_drop_radius_km * (1.5 if surge else 1.0)
-    compatible = {
-        r["rider_id"] for r in rows
-        if haversine_km(r["drop_lat"], r["drop_lng"], order["drop_lat"], order["drop_lng"]) <= drop_radius
-    }
-    nearest = candidates[0].distance_km
-    for c in candidates:
-        if c.distance_km > nearest + s.batch_max_extra_pickup_km:
-            break
-        if c.rider_id in compatible:
-            c.batched = True
-            return [c] + [other for other in candidates if other is not c]
+    if not rows:
+        return candidates
+    existing = {row["rider_id"]: row for row in rows}
+    compatible = [c for c in shortlist if c.rider_id in existing and haversine_km(
+        existing[c.rider_id]["drop_lat"], existing[c.rider_id]["drop_lng"],
+        order["drop_lat"], order["drop_lng"]) <= s.batch_drop_radius_km * (1.5 if surge else 1.0)]
+    if not compatible:
+        return candidates
+    pipe = ctx.redis.pipeline(transaction=False)
+    for c in compatible:
+        pipe.hgetall(loc_key(c.rider_id))
+    positions = await pipe.execute()
+    model = events.speed_model(ctx)
+    new = RouteOrder(order["id"], order["status"], (order["pickup_lat"], order["pickup_lng"]),
+                     (order["drop_lat"], order["drop_lng"]))
+    solo_eta = plan_route(new.pickup, [new], model)[-1].eta_seconds + travel_seconds(
+        nearest, model.speed_kmph, model.road_factor)
+    now = datetime.now(UTC)
+    new_budget = max(solo_eta, min(solo_eta + s.batch_max_new_delay_seconds,
+                                  (order["promised_at"] - now).total_seconds()))
+    scored = []
+    for c, pos in zip(compatible, positions, strict=True):
+        if not pos or not ctx.locations.is_fresh(float(pos["ts"])):
+            continue
+        row = existing[c.rider_id]
+        old = RouteOrder(row["id"], row["status"], (row["pickup_lat"], row["pickup_lng"]),
+                         (row["drop_lat"], row["drop_lng"]))
+        start = (float(pos["lat"]), float(pos["lng"]))
+        before_eta = plan_route(start, [old], model)[-1].eta_seconds
+        delay_budget = max(0, min(s.batch_max_existing_delay_seconds,
+                                  (row["promised_at"] - now).total_seconds() - before_eta))
+        result = insertion(start, old, new, nearest, model,
+                           max_existing_delay_s=int(delay_budget), max_new_eta_s=int(new_budget))
+        if result:
+            c.estimated_saving_km = result.saving_km
+            c.estimated_existing_delay_s = result.existing_delay_s
+            scored.append((result.saving_km, -result.new_eta_s, c.rider_id, c))
+    if scored:
+        chosen = max(scored, key=lambda item: item[:3])[3]
+        chosen.batched = True
+        return [chosen] + [c for c in candidates if c is not chosen]
     return candidates
 
 
@@ -134,11 +185,21 @@ async def _reserve_and_offer(ctx: Context, order_id: str, candidate: Candidate):
             return None, False
         if await conn.fetchval("SELECT 1 FROM offers WHERE order_id=$1 AND status='PENDING'", order_id):
             return None, False
+        if await conn.fetchval(
+            "SELECT 1 FROM offers WHERE order_id=$1 AND rider_id=$2 AND (status='REJECTED' OR "
+            "(status='EXPIRED' AND responded_at > clock_timestamp() - make_interval(secs => $3)))",
+            order_id, candidate.rider_id, ctx.settings.expired_offer_cooldown_seconds,
+        ):
+            return None, True
+        # GPS may have gone stale while the candidate list was being evaluated.
+        if not await ctx.locations.is_online(candidate.rider_id):
+            return None, True
         # Re-checked under the row lock: parallel dispatchers can never over-book a rider.
         reserved = await conn.fetchval(
             "UPDATE riders SET reserved = reserved + 1 "
-            "WHERE id=$1 AND active_load + reserved < capacity RETURNING id",
-            candidate.rider_id,
+            "WHERE id=$1 AND active_load + reserved < capacity "
+            "AND (NOT $2::boolean OR active_load + reserved=1) RETURNING id",
+            candidate.rider_id, candidate.batched,
         )
         if not reserved:
             return None, True
@@ -151,7 +212,9 @@ async def _reserve_and_offer(ctx: Context, order_id: str, candidate: Candidate):
         await conn.execute(
             "INSERT INTO order_events (order_id, type, status, actor_id, data) VALUES ($1,$2,$3,$4,$5)",
             order_id, "OFFER_SENT", READY, candidate.rider_id,
-            {"offer_id": offer["id"], "distance_m": offer["distance_m"], "batched": candidate.batched},
+            {"offer_id": offer["id"], "distance_m": offer["distance_m"], "batched": candidate.batched,
+             "estimated_saving_km": candidate.estimated_saving_km if candidate.batched else 0,
+             "estimated_existing_delay_s": candidate.estimated_existing_delay_s if candidate.batched else 0},
         )
     return offer, False
 
@@ -231,6 +294,9 @@ async def accept_offer(ctx: Context, rider_id: str, offer_id: str):
             outcome = "expired_now"
         elif offer["status"] != "PENDING":
             outcome = offer["status"].lower()
+        elif not await ctx.locations.is_online(rider_id):
+            await _close_offer(conn, offer, "EXPIRED")
+            outcome = "offline"
         elif order["status"] != READY or order["rider_id"]:
             await _close_offer(conn, offer, "CANCELLED")
             outcome = "cancelled"
@@ -240,7 +306,7 @@ async def accept_offer(ctx: Context, rider_id: str, offer_id: str):
                 rider_id,
             )
             order = await conn.fetchrow(
-                "UPDATE orders SET rider_id=$2, assigned_at=clock_timestamp(), updated_at=clock_timestamp() "
+                "UPDATE orders SET rider_id=$2, assigned_at=clock_timestamp(), updated_at=clock_timestamp(), version=version+1 "
                 "WHERE id=$1 AND rider_id IS NULL RETURNING *",
                 ref["order_id"], rider_id,
             )
@@ -258,9 +324,14 @@ async def accept_offer(ctx: Context, rider_id: str, offer_id: str):
         return order, False
     if outcome == "already":
         return order, True
+    if outcome == "offline":
+        await request_dispatch(ctx, ref["order_id"])
+        await kick_waiting(ctx)
+        raise AppError(409, "RIDER_OFFLINE", "Send a fresh location ping before accepting an offer")
     if outcome in ("expired_now", "expired"):
         if outcome == "expired_now":
             await request_dispatch(ctx, ref["order_id"])
+            await kick_waiting(ctx)
         raise AppError(409, "OFFER_EXPIRED",
                        "The offer timed out and the order has moved to the next rider")
     if outcome == "rejected":
@@ -298,11 +369,11 @@ async def expire_offer(ctx: Context, offer_id: str) -> bool:
         await ctx.queue.enqueue(timeout_job(offer_id), delay=remaining + 0.05)
         return False
     await request_dispatch(ctx, ref["order_id"])
+    await kick_waiting(ctx)
     return True
 
 
 async def after_assignment(ctx: Context, order) -> None:
-    await ctx.locations.add_order(order["rider_id"], order["id"])
     await events.publish_order(ctx, order, "assigned")
 
 

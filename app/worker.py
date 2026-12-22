@@ -70,8 +70,10 @@ class Worker:
     async def sweep_offline_riders(self) -> None:
         gone = await self.ctx.locations.prune_offline()
         for rider_id in gone:
+            if await self.ctx.locations.is_online(rider_id):
+                continue  # a ping raced the sweep notification
             for order_id in await self.ctx.redis.smembers(orders_key(rider_id)):
-                await events.publish(self.ctx, order_id, "rider_offline", rider_id=rider_id)
+                await events.publish(self.ctx, order_id, "rider_offline", rider_id=rider_id, rider_online=False, eta=None, eta_seconds=None)
         if gone:
             log.info("%d rider(s) went offline", len(gone))
 
@@ -97,10 +99,10 @@ class Worker:
     async def restore_rider_orders(self) -> None:
         """Rebuild rider -> orders sets (used for live tracking) after a Redis restart."""
         rows = await self.ctx.db.fetch(
-            "SELECT rider_id, id FROM orders WHERE status IN ('READY','PICKED_UP') AND rider_id IS NOT NULL"
+            "SELECT * FROM orders WHERE status IN ('READY','PICKED_UP') AND rider_id IS NOT NULL"
         )
         for row in rows:
-            await self.ctx.locations.add_order(row["rider_id"], row["id"])
+            await events.cache_order(self.ctx, row)
 
 
 async def main() -> None:

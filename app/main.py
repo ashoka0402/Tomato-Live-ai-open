@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from app.admin.routes import router as admin_router
 from app.auth.routes import router as auth_router
@@ -12,7 +13,7 @@ from app.bootstrap import build_context, close_context
 from app.config import get_settings
 from app.context import Ctx
 from app.dispatch.routes import router as dispatch_router
-from app.errors import register_error_handlers
+from app.errors import error_response, register_error_handlers
 from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
 from app.payments.routes import router as payments_router
@@ -29,6 +30,50 @@ Order dispatch and live tracking.
 
 **Errors** always look like `{"error": {"code", "message", "details?"}}`.
 """
+
+
+class SecurityHeaders:
+    """ASGI middleware: no response buffering, so SSE stays truly streaming."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        async def secure_send(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "no-referrer"
+                if scope.get("path", "").startswith("/api/"):
+                    headers["Cache-Control"] = "no-store"
+                if scope.get("scheme") == "https":
+                    headers["Strict-Transport-Security"] = "max-age=31536000"
+            await send(message)
+        # Bound the actual body, including chunked requests. GET/SSE is never buffered.
+        if scope.get("type") == "http" and scope.get("method") == "POST" and scope.get("path", "").startswith("/api/"):
+            limit = 64 * 1024 if scope["path"] == "/api/payments/webhook" else 256 * 1024
+            body = bytearray()
+            while True:
+                event = await receive()
+                if event["type"] == "http.disconnect":
+                    return
+                chunk = event.get("body", b"")
+                if len(body) + len(chunk) > limit:
+                    await error_response(413, "PAYLOAD_TOO_LARGE", "Request body too large")(scope, receive, secure_send)
+                    return
+                body.extend(chunk)
+                if not event.get("more_body", False):
+                    break
+            sent = False
+            async def bounded_receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await receive()
+            await self.app(scope, bounded_receive, secure_send)
+        else:
+            await self.app(scope, receive, secure_send)
 
 
 @asynccontextmanager
@@ -60,6 +105,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["Idempotent-Replayed", "Retry-After"],
     )
+    app.add_middleware(SecurityHeaders)
     register_error_handlers(app)
 
     app.include_router(auth_router)

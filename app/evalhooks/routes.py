@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.context import Ctx
 from app.errors import ERROR_RESPONSES
 from app.ids import new_id
+from app.ratelimit import EVAL_ACTORS, rate_limit
 from app.security import create_token
 
 router = APIRouter(prefix="/api/eval", tags=["eval hooks"], responses=ERROR_RESPONSES)
@@ -41,7 +42,8 @@ class ActorsOut(BaseModel):
     customers: list[ActorOut]
 
 
-@router.post("/actors", response_model=ActorsOut, summary="Create riders, restaurants and customers")
+@router.post("/actors", response_model=ActorsOut, summary="Create riders, restaurants and customers",
+             dependencies=[rate_limit(EVAL_ACTORS)])
 async def create_actors(body: ActorsIn, ctx: Ctx):
     users: list[tuple] = []
     riders, restaurants, customers = [], [], []
@@ -59,8 +61,8 @@ async def create_actors(body: ActorsIn, ctx: Ctx):
     # Customers live within roughly 2 km.
     for i in range(body.customers):
         cid = new_id("cus")
-        lat = body.near.lat + random.uniform(-0.015, 0.015)
-        lng = body.near.lng + random.uniform(-0.015, 0.015)
+        lat = max(-85.0, min(85.0, body.near.lat + random.uniform(-0.015, 0.015)))
+        lng = (body.near.lng + random.uniform(-0.015, 0.015) + 180) % 360 - 180
         users.append((cid, "customer", f"Eval Customer {i + 1}", lat, lng))
         customers.append(ActorOut(id=cid, token=create_token(cid, "customer")))
 

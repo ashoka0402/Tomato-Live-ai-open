@@ -32,6 +32,8 @@ def create_token(user_id: str, role: str) -> str:
 
 
 def decode_token(token: str) -> Principal:
+    if len(token) > 4096:
+        raise AppError(401, "UNAUTHORIZED", "Invalid token", headers=_BEARER_HEADERS)
     try:
         claims = jwt.decode(
             token,
@@ -43,7 +45,7 @@ def decode_token(token: str) -> Principal:
         raise AppError(401, "TOKEN_EXPIRED", "Token has expired", headers=_BEARER_HEADERS) from None
     except jwt.InvalidTokenError:
         raise AppError(401, "UNAUTHORIZED", "Invalid token", headers=_BEARER_HEADERS) from None
-    if claims["role"] not in ROLES:
+    if not isinstance(claims["sub"], str) or not claims["sub"] or claims["role"] not in ROLES:
         raise AppError(401, "UNAUTHORIZED", "Invalid token", headers=_BEARER_HEADERS)
     return Principal(id=claims["sub"], role=claims["role"])
 

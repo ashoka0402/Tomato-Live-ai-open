@@ -1,9 +1,8 @@
-"""Support answers.
+"""Support intent routing and deterministic, tool-grounded factual answers.
 
-With an LLM key: the model drives tool calls (any OpenAI-compatible API), then a
-grounding check rejects answers that claim a status the database does not have.
-Without a key, or if the model fails or is rejected: a rules engine calls the same
-tools and writes the answer from templates, which is grounded by construction.
+Known intents take a zero-model-cost fast path. Ambiguous natural language may
+use one bounded model request, with a forced enum-valued tool call. The model
+never receives order data or writes factual customer-facing text.
 """
 
 import json
@@ -13,19 +12,19 @@ import re
 import httpx
 
 from app.context import Context
-from app.support.tools import TOOL_SCHEMAS, SupportTools
+from app.support.tools import SupportTools
 
 log = logging.getLogger("tomato.support")
 
 ORDER_ID_RE = re.compile(r"ord_[0-9a-f]{8,}")
 ACTIVE = ("PLACED", "ACCEPTED", "READY", "PICKED_UP")
 
-SYSTEM_PROMPT = """You are Tomato's food-delivery support assistant.
-Answer the customer's question about their order in at most 3 short sentences.
-Rules:
-- Get every fact from the tools. Never state a status, time, ETA or delay reason that a tool did not return.
-- For "why is it late" use get_delay_analysis. For "where is it" use get_order and get_tracking.
-- If the order is not found, say so and ask for the order id. Do not guess."""
+INTENTS = ("where_is_order", "why_late", "cancel", "other")
+INTENT_TOOL = {"type": "function", "function": {
+    "name": "classify_support_intent", "description": "Choose the user's support question category; no facts.",
+    "parameters": {"type": "object", "properties": {"intent": {"type": "string", "enum": list(INTENTS)}},
+                   "required": ["intent"], "additionalProperties": False},
+}}
 
 STATUS_SENTENCE = {
     "PLACED": "has been placed and is waiting for the restaurant to accept it",
@@ -48,70 +47,28 @@ def detect_intent(question: str) -> str:
     return "other"
 
 
-# --- grounding check ----------------------------------------------------------------
-
-_CLAIMS = [
-    (re.compile(r"\b(has been|was|is|been|already|successfully)\s+delivered\b"), {"DELIVERED"}),
-    (re.compile(r"\b(picked up|out for delivery|on (its|the) way to you)\b"), {"PICKED_UP", "DELIVERED"}),
-    (re.compile(r"\bcancell?ed\b"), {"CANCELLED"}),
-    (re.compile(r"\b(being prepared|is preparing|being cooked|is cooking)\b"), {"ACCEPTED"}),
-    (re.compile(r"\b(food|order)\s+(is|has been)\s+(now\s+)?ready\b"), {"READY", "PICKED_UP", "DELIVERED"}),
-    (re.compile(r"\b(has been|was)\s+accepted\b"), {"ACCEPTED", "READY", "PICKED_UP", "DELIVERED"}),
-]
-_HEDGE = re.compile(r"(\bnot\b|n't\b|\byet\b|\bonce\b|\bwhen\b|\bafter\b|\bwill\b|\bsoon\b|\bif\b|"
-                    r"\bbefore\b|\bcan\b|\buntil\b)")
-_CAPS_STATUS = re.compile(r"\b(PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED)\b")
-
-
-def is_grounded(answer: str, status: str | None) -> bool:
-    if status is None:
-        return not any(p.search(answer.lower()) for p, _ in _CLAIMS)
-    if any(token != status for token in _CAPS_STATUS.findall(answer)):
-        return False
-    for sentence in re.split(r"(?<=[.!?])\s+", answer.lower()):
-        if _HEDGE.search(sentence):
-            continue
-        for pattern, allowed in _CLAIMS:
-            if pattern.search(sentence) and status not in allowed:
-                return False
-    return True
-
-
-# --- LLM with tools -------------------------------------------------------------------
-
-
-async def llm_answer(ctx: Context, tools: SupportTools, question: str, order_id: str | None,
-                     client: httpx.AsyncClient | None = None) -> str:
+async def llm_intent(ctx: Context, question: str) -> str:
+    """One optional, low-token model call. Only a validated intent can cross the boundary."""
     s = ctx.settings
-    user_content = question if not order_id else f"{question}\n(Order in question: {order_id})"
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_content}]
-    owns_client = client is None
-    client = client or httpx.AsyncClient(timeout=s.llm_timeout_seconds)
-    try:
-        for _ in range(5):
-            response = await client.post(
-                f"{s.llm_base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {s.llm_api_key}"},
-                json={"model": s.llm_model, "messages": messages, "tools": TOOL_SCHEMAS,
-                      "temperature": 0},
-            )
-            response.raise_for_status()
-            message = response.json()["choices"][0]["message"]
-            calls = message.get("tool_calls")
-            if not calls:
-                return (message.get("content") or "").strip()
-            messages.append(message)
-            for call in calls:
-                try:
-                    arguments = json.loads(call["function"].get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    arguments = {}
-                result = await tools.call(call["function"]["name"], arguments)
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-        raise RuntimeError("model kept calling tools")
-    finally:
-        if owns_client:
-            await client.aclose()
+    async with httpx.AsyncClient(timeout=min(s.llm_timeout_seconds, 5.0)) as client:
+        response = await client.post(
+            f"{s.llm_base_url.rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {s.llm_api_key}"},
+            json={"model": s.llm_model, "messages": [
+                {"role": "system", "content": "Classify a delivery support question. Call the intent tool only."},
+                {"role": "user", "content": question}], "tools": [INTENT_TOOL],
+                "tool_choice": {"type": "function", "function": {"name": "classify_support_intent"}},
+                "temperature": 0, "max_tokens": 64},
+        )
+        response.raise_for_status()
+        calls = response.json()["choices"][0]["message"]["tool_calls"]
+        if len(calls) != 1 or calls[0]["function"]["name"] != "classify_support_intent":
+            raise ValueError("invalid intent tool call")
+        args = json.loads(calls[0]["function"]["arguments"])
+        intent = args.get("intent")
+        if intent not in INTENTS:
+            raise ValueError("invalid support intent")
+        return intent
 
 
 # --- rules fallback ---------------------------------------------------------------------
@@ -127,8 +84,11 @@ def compose(intent: str, order: dict, tracking: dict, delay: dict) -> str:
 
     extra = ""
     if status == "READY":
-        extra = (" A rider has been assigned and is on the way to pick it up." if tracking["rider_assigned"]
-                 else " We are finding a rider for it.")
+        if tracking["rider_assigned"]:
+            extra = (" A rider has been assigned, but their location signal is unavailable."
+                     if tracking["rider_online"] is not True else " A rider has been assigned to pick it up.")
+        else:
+            extra = " We are finding a rider for it."
     eta = None if unpaid else tracking.get("eta_minutes")  # no promises before payment
     eta_text = f" Estimated arrival in about {eta} minutes." if eta else ""
 
@@ -165,6 +125,13 @@ async def resolve_order_id(tools: SupportTools, question: str, order_id: str | N
 
 async def answer(ctx: Context, tools: SupportTools, question: str, order_id: str | None) -> dict:
     intent = detect_intent(question)
+    source = "rules"
+    if intent == "other" and ctx.settings.llm_api_key:
+        try:
+            intent = await llm_intent(ctx, question)
+            source = "llm"
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, RuntimeError) as exc:
+            log.warning("intent classifier unavailable (%s), using rules", type(exc).__name__)
     requested = order_id or ORDER_ID_RE.search(question)
     order_id = await resolve_order_id(tools, question, order_id)
     facts = await tools.call("get_order", {"order_id": order_id}) if order_id else {"error": "none"}
@@ -181,18 +148,5 @@ async def answer(ctx: Context, tools: SupportTools, question: str, order_id: str
               "delay": {k: delay[k] for k in ("code", "reason", "is_late", "minutes_past_promise")},
               "eta_minutes": tracking["eta_minutes"]}
 
-    if ctx.settings.llm_api_key:
-        try:
-            before = len(tools.calls)
-            text = await llm_answer(ctx, tools, question, order_id)
-            # re-read: the status may have moved while the model was thinking
-            current = (await tools.call("get_order", {"order_id": order_id}))["status"]
-            if text and len(tools.calls) - 1 > before and is_grounded(text, current):
-                return {**result, "status": current, "answer": text, "source": "llm",
-                        "tool_calls": tools.calls}
-            log.warning("LLM answer rejected by grounding check: %r", text)
-        except (httpx.HTTPError, KeyError, ValueError, RuntimeError) as exc:
-            log.warning("LLM unavailable, using rules: %s", exc)
-
-    text = compose(intent, facts, tracking, delay)  # same tool results, fixed templates
-    return {**result, "answer": text, "source": "rules", "tool_calls": tools.calls}
+    text = compose(intent, facts, tracking, delay)
+    return {**result, "answer": text, "source": source, "tool_calls": tools.calls}

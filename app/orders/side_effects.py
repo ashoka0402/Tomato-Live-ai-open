@@ -11,10 +11,8 @@ async def after_order_change(ctx: Context, order, previous_status: str | None = 
     status = order["status"]
     await events.publish_order(ctx, order, "status")
     if status == READY and not order["rider_id"]:
-        await dispatch.request_dispatch(ctx, order["id"])  # never inside the request
+        await dispatch.request_dispatch(ctx, order["id"])  # only enqueue; work runs in the worker
     if status in TERMINAL:
         await ctx.redis.zrem(dispatch.WAITING_KEY, order["id"])
-        if order["rider_id"]:
-            await ctx.locations.remove_order(order["rider_id"], order["id"])
-    if status == DELIVERED or released_offer_riders:
+    if status in TERMINAL or released_offer_riders:
         await dispatch.kick_waiting(ctx)

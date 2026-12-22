@@ -11,12 +11,9 @@ from app.support.delay import Facts, classify
 from tests.helpers import auth
 
 
-def test_grounding_check():
-    assert not agent.is_grounded("Your order has been delivered.", "PICKED_UP")
-    assert not agent.is_grounded("It is out for delivery!", "READY")
-    assert not agent.is_grounded("Status: DELIVERED", "READY")
-    assert agent.is_grounded("It hasn't been picked up yet.", "READY")
-    assert agent.is_grounded("Your order is on the way to you.", "PICKED_UP")
+def test_common_intents_need_no_model():
+    assert agent.detect_intent("Where is my order?") == "where_is_order"
+    assert agent.detect_intent("Why is it late?") == "why_late"
 
 
 def test_delay_classification():
@@ -60,15 +57,14 @@ async def test_rules_answers_match_real_status(world):
     assert snoop["status"] is None and snoop["order_id"] is None
 
 
-def fake_llm(order_id: str, final_text: str):
+def fake_llm(intent: str, untrusted_text: str):
     def handler(request: httpx.Request) -> httpx.Response:
-        messages = json.loads(request.content)["messages"]
-        if not any(m["role"] == "tool" for m in messages):
-            message = {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "c1", "type": "function",
-                "function": {"name": "get_order", "arguments": json.dumps({"order_id": order_id})}}]}
-        else:
-            message = {"role": "assistant", "content": final_text}
+        payload = json.loads(request.content)
+        assert payload["max_tokens"] == 64
+        assert payload["tool_choice"]["function"]["name"] == "classify_support_intent"
+        message = {"role": "assistant", "content": untrusted_text, "tool_calls": [{
+            "id": "c1", "type": "function", "function": {
+                "name": "classify_support_intent", "arguments": json.dumps({"intent": intent})}}]}
         return httpx.Response(200, json={"choices": [{"message": message}]})
 
     transport = httpx.MockTransport(handler)
@@ -76,20 +72,21 @@ def fake_llm(order_id: str, final_text: str):
                            HTTPError=httpx.HTTPError)
 
 
-async def test_llm_answer_used_only_when_grounded(world, ctx, monkeypatch):
+async def test_model_cannot_render_facts(world, ctx, monkeypatch):
     w = await world()
     order = await w.placed_and_paid()
     await w.status(order["id"], w.restaurants[0], "ACCEPTED")
     monkeypatch.setattr(ctx.settings, "llm_api_key", "test-key")
-
-    monkeypatch.setattr(agent, "httpx", fake_llm(order["id"], "Your food is being prepared."))
-    good = await ask(w, w.customers[0], "where is my order?")
-    assert good["source"] == "llm" and good["answer"] == "Your food is being prepared."
-
-    monkeypatch.setattr(agent, "httpx", fake_llm(order["id"], "Great news, it has been delivered!"))
-    bad = await ask(w, w.customers[0], "where is my order?")
+    monkeypatch.setattr(agent, "httpx", fake_llm("where_is_order", "It was delivered, ETA 2 minutes!"))
+    good = await ask(w, w.customers[0], "Any news about my meal?")
+    assert good["source"] == "llm" and "preparing" in good["answer"]
+    assert "delivered" not in good["answer"] and good["status"] == "ACCEPTED"
+    monkeypatch.setattr(agent, "httpx", fake_llm("DELIVERED", "It was delivered!"))
+    bad = await ask(w, w.customers[0], "Any news about my meal?")
     assert bad["source"] == "rules" and "delivered" not in bad["answer"]
     assert bad["status"] == "ACCEPTED"
+    fast = await ask(w, w.customers[0], "Where is my order?")
+    assert fast["source"] == "rules"
 
 
 async def test_ops_delay_dashboard_requires_admin(world):

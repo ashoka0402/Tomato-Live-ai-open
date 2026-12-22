@@ -83,3 +83,24 @@ async def test_subscriber_is_told_when_the_rider_goes_silent(world):
     assert any(name == "rider_offline" for name, _ in events), [name for name, _ in events]
     status = await w.api.get(f"/api/riders/{rider['id']}", headers=auth(rider))
     assert status.json()["online"] is False
+
+
+async def test_older_committed_state_cannot_overwrite_tracking(world, ctx):
+    from app.tracking.events import cache_order, track_key
+    w = await world()
+    order = await w.placed_and_paid()
+    old = await ctx.db.fetchrow("SELECT * FROM orders WHERE id=$1", order["id"])
+    await w.status(order["id"], w.restaurants[0], "ACCEPTED")
+    assert not await cache_order(ctx, old)
+    cached = await ctx.redis.hgetall(track_key(order["id"]))
+    assert cached["status"] == "ACCEPTED" and int(cached["version"]) > old["version"]
+
+
+async def test_unassigned_rider_cannot_open_tracking(world):
+    w = await world(riders=1)
+    rider = w.riders[0]
+    await w.ping(rider, 100)
+    order = await w.ready_order()
+    await w.wait_offer(rider, order["id"])
+    result = await w.api.get(f"/api/orders/{order['id']}/track", headers=auth(rider))
+    assert result.status_code == 403

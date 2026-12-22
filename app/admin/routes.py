@@ -61,9 +61,40 @@ async def invariants(ctx: Ctx):
         "SELECT r.id FROM riders r WHERE r.active_load <> (SELECT count(*) FROM orders o "
         "WHERE o.rider_id=r.id AND o.status IN ('READY','PICKED_UP'))"
     )
+    reservation_drift = await ctx.db.fetch(
+        "SELECT r.id FROM riders r WHERE r.reserved <> (SELECT count(*) FROM offers f "
+        "WHERE f.rider_id=r.id AND f.status='PENDING')"
+    )
     return {
-        "ok": not (over_capacity or multi_accept or load_drift),
+        "ok": not (over_capacity or multi_accept or load_drift or reservation_drift),
+        "riders_with_reservation_drift": [dict(r) for r in reservation_drift],
         "riders_over_capacity": [dict(r) for r in over_capacity],
         "orders_with_multiple_accepts": [r["order_id"] for r in multi_accept],
         "riders_with_load_drift": [r["id"] for r in load_drift],
     }
+
+
+@router.get("/metrics", summary="Measured dispatch latency, SLA and model-estimated batching savings")
+async def metrics(ctx: Ctx, minutes: int = Query(60, ge=1, le=1440)):
+    row = await ctx.db.fetchrow(
+        "SELECT count(*) AS orders, count(assigned_at) AS assigned, "
+        "count(*) FILTER (WHERE status='DELIVERED') AS delivered, "
+        "count(*) FILTER (WHERE status='DELIVERED' AND delivered_at <= promised_at) AS on_time, "
+        "percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM assigned_at-ready_at)) "
+        "FILTER (WHERE assigned_at IS NOT NULL AND ready_at IS NOT NULL) AS p50, "
+        "percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM assigned_at-ready_at)) "
+        "FILTER (WHERE assigned_at IS NOT NULL AND ready_at IS NOT NULL) AS p95 "
+        "FROM orders WHERE created_at >= clock_timestamp() - make_interval(mins => $1)", minutes)
+    batch = await ctx.db.fetchrow(
+        "SELECT count(*) FILTER (WHERE f.batched) AS batched, "
+        "COALESCE(sum((e.data->>'estimated_saving_km')::float) FILTER (WHERE f.batched),0) AS saving "
+        "FROM offers f JOIN orders o ON o.id=f.order_id "
+        "LEFT JOIN order_events e ON e.order_id=f.order_id AND e.type='OFFER_SENT' "
+        "AND e.data->>'offer_id'=f.id "
+        "WHERE f.status='ACCEPTED' AND o.created_at >= clock_timestamp() - make_interval(mins => $1)", minutes)
+    return {"window_minutes": minutes, "orders": row["orders"], "assigned": row["assigned"],
+            "delivered": row["delivered"], "delivered_on_time": row["on_time"],
+            "ready_to_assigned_p50_seconds": None if row["p50"] is None else round(float(row["p50"]), 3),
+            "ready_to_assigned_p95_seconds": None if row["p95"] is None else round(float(row["p95"]), 3),
+            "batched_accepted_offers": batch["batched"], "estimated_avoided_km": round(batch["saving"], 3),
+            "savings_note": "Model estimate at offer time, not measured road distance"}

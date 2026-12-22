@@ -54,3 +54,12 @@ async def test_replay_and_provider_retry(world, ctx):
     )
     assert payments == 1
     assert (await w.get(order["id"], w.customers[0]))["payment_status"] == "PAID"
+
+
+async def test_conflicting_event_id_and_malformed_timestamp(world):
+    w, order, event = await _setup(world)
+    assert (await w.webhook(event)).status_code == 200
+    conflict = {**event, "data": {**event["data"], "amount": order["total"] + 1}}
+    assert code(await w.webhook(conflict)) == (409, "PAYMENT_EVENT_CONFLICT")
+    malformed = "t=" + "9" * 100 + ",v1=" + "a" * 64
+    assert code(await w.webhook(event, malformed)) == (401, "SIGNATURE_MALFORMED")

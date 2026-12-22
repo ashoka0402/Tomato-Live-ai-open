@@ -13,12 +13,12 @@ REASONS = {
     "PAYMENT_PENDING": "We have not received the payment confirmation, so the restaurant cannot accept it",
     "RESTAURANT_NOT_ACCEPTED": "The restaurant has not accepted it yet",
     "KITCHEN_DELAY": "The restaurant is taking longer than usual to prepare it",
-    "NO_RIDER_AVAILABLE": "All nearby riders are busy, and we are still looking for one",
+    "NO_RIDER_AVAILABLE": "No available rider has been matched yet; we are still looking",
     "RIDERS_NOT_ACCEPTING": "Nearby riders have not accepted it yet, so we are offering it to others",
     "RIDER_OFFLINE": "We have temporarily lost the rider's location signal",
     "PICKUP_DELAY": "The rider is taking longer than usual to collect it",
     "SHARED_ROUTE": "Your rider is completing another nearby delivery on the same route first",
-    "TRAFFIC_OR_DISTANCE": "Traffic or distance is making the ride slower than estimated",
+    "TRAFFIC_OR_DISTANCE": "The trip is taking longer than estimated; the exact cause is not confirmed",
 }
 
 LATE_GRACE = timedelta(minutes=5)
