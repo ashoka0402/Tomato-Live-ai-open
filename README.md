@@ -207,7 +207,7 @@ python scripts/simulate.py                        # 200 orders, 100 moving rider
 python scripts/simulate.py --orders 300 --duration 120
 ```
 
-The tests run the real server against real Postgres and Redis, including the dispatch races (parallel accepts, concurrent dispatch jobs, accept against expiry). The simulator drives the public API only and needs `EVAL_HOOKS_ENABLED=true`.
+The tests run the real server against real Postgres and Redis, including the dispatch races (parallel accepts, concurrent dispatch jobs, accept against expiry). [GitHub Actions](https://github.com/ashoka0402/Tomato-Live-ai-open/actions) runs the suite and the 300-order/100-rider scenario on main (orders arrive over 120 seconds, with an additional drain window). The simulator drives the public API only and needs `EVAL_HOOKS_ENABLED=true`.
 
 Pre-upgrade baseline reported by the original implementation (not rerun after the hardening changes): 100 riders and 300 orders arriving over 2 minutes, simulator and server on one 2-core machine:
 

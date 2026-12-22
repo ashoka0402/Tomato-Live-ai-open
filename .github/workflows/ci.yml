@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -37,3 +38,49 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/tomato_test
           TEST_REDIS_URL: redis://localhost:6379/15
+
+      - name: Evaluator-style load test (main only)
+        if: github.event_name != 'pull_request'
+        timeout-minutes: 8
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/tomato_bench
+          REDIS_URL: redis://localhost:6379/0
+          EVAL_HOOKS_ENABLED: 'true'
+          PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+          JWT_SECRET: ci-only-ephemeral-secret-not-for-production
+          RUN_WORKER: 'true'
+          ADMIN_EMAIL: ci-admin@tomato.test
+          ADMIN_PASSWORD: ci-only-ephemeral-admin-password
+        run: |
+          python - <<'PY'
+          import asyncio, asyncpg
+          async def main():
+              conn = await asyncpg.connect('postgresql://postgres:postgres@localhost:5432/postgres')
+              await conn.execute('CREATE DATABASE tomato_bench')
+              await conn.close()
+          asyncio.run(main())
+          PY
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log > /tmp/tomato-server.log 2>&1 &
+          SERVER=$!
+          trap 'kill "$SERVER" 2>/dev/null || true; tail -100 /tmp/tomato-server.log' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/health
+          python scripts/simulate.py --base-url http://127.0.0.1:8000 --riders 100 --orders 300 --duration 120 --seed 42 --max-wait 120
+
+          python - <<'PY'
+          import httpx, json, os
+          with httpx.Client(base_url='http://127.0.0.1:8000') as api:
+              auth = api.post('/api/auth/login', json={'email': os.environ['ADMIN_EMAIL'], 'password': os.environ['ADMIN_PASSWORD']})
+              auth.raise_for_status()
+              headers = {'Authorization': 'Bearer ' + auth.json()['token']}
+              inv = api.get('/api/admin/invariants', headers=headers)
+              inv.raise_for_status()
+              print('Database invariants:', json.dumps(inv.json()))
+              assert inv.json()['ok'], inv.json()
+              metrics = api.get('/api/admin/metrics', headers=headers)
+              metrics.raise_for_status()
+              print('Dispatch metrics:', json.dumps(metrics.json()))
+          PY

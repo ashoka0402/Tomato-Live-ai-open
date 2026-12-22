@@ -27,6 +27,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--base-url", default="http://127.0.0.1:8000")
     p.add_argument("--orders", type=int, default=200)
+    p.add_argument("--seed", type=int, default=42, help="seed for synthetic scenario generation")
     p.add_argument("--riders", type=int, default=100)
     p.add_argument("--restaurants", type=int, default=20)
     p.add_argument("--customers", type=int, default=50)
@@ -279,6 +280,7 @@ riders over capacity  {len(overloaded)}""")
 
 async def main():
     args = parse_args()
+    random.seed(args.seed)
     limits = httpx.Limits(max_connections=200, max_keepalive_connections=100)
     async with httpx.AsyncClient(base_url=args.base_url, timeout=30, limits=limits) as client:
         ok = await Sim(args, client).run()
