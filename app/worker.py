@@ -8,6 +8,8 @@ import logging
 from app.bootstrap import build_context, close_context
 from app.context import Context
 from app.dispatch import service as dispatch
+from app.riders.locations import orders_key
+from app.tracking import events
 
 log = logging.getLogger("tomato.worker")
 
@@ -67,6 +69,9 @@ class Worker:
 
     async def sweep_offline_riders(self) -> None:
         gone = await self.ctx.locations.prune_offline()
+        for rider_id in gone:
+            for order_id in await self.ctx.redis.smembers(orders_key(rider_id)):
+                await events.publish(self.ctx, order_id, "rider_offline", rider_id=rider_id)
         if gone:
             log.info("%d rider(s) went offline", len(gone))
 

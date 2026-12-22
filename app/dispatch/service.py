@@ -19,6 +19,7 @@ from app.errors import AppError
 from app.geo import haversine_km
 from app.ids import new_id
 from app.orders.state_machine import READY
+from app.tracking import events
 
 log = logging.getLogger("tomato.dispatch")
 
@@ -174,12 +175,14 @@ async def dispatch_order(ctx: Context, order_id: str) -> str | None:
         if offer:
             await ctx.redis.zrem(WAITING_KEY, order_id)
             await ctx.queue.enqueue(timeout_job(offer["id"]), delay=ctx.settings.offer_timeout_seconds)
+            await events.publish(ctx, order_id, "dispatch", state="offered_to_rider")
             return offer["id"]
         if not keep_trying:
             return None
 
     ready = order["ready_at"] or order["created_at"]
-    await ctx.redis.zadd(WAITING_KEY, {order_id: ready.timestamp()}, nx=True)
+    if await ctx.redis.zadd(WAITING_KEY, {order_id: ready.timestamp()}, nx=True):
+        await events.publish(ctx, order_id, "dispatch", state="searching_for_rider")
     await request_dispatch(ctx, order_id, delay=ctx.settings.dispatch_retry_seconds)
     return None
 
@@ -300,6 +303,7 @@ async def expire_offer(ctx: Context, offer_id: str) -> bool:
 
 async def after_assignment(ctx: Context, order) -> None:
     await ctx.locations.add_order(order["rider_id"], order["id"])
+    await events.publish_order(ctx, order, "assigned")
 
 
 async def pending_offers(ctx: Context, rider_id: str) -> list[dict]:

@@ -15,6 +15,8 @@ from app.errors import register_error_handlers
 from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
 from app.riders.routes import router as riders_router
+from app.tracking.hub import EventHub
+from app.tracking.routes import router as tracking_router
 from app.worker import Worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -29,6 +31,8 @@ Order dispatch and live tracking.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ctx = await build_context()
+    ctx.hub = EventHub(ctx.redis)
+    await ctx.hub.start()
     app.state.ctx = ctx
     await seed_admin(ctx)
     worker = Worker(ctx) if ctx.settings.run_worker else None
@@ -39,6 +43,7 @@ async def lifespan(app: FastAPI):
     finally:
         if worker:
             await worker.stop()
+        await ctx.hub.stop()
         await close_context(ctx)
 
 
@@ -58,6 +63,7 @@ def create_app() -> FastAPI:
     app.include_router(orders_router)
     app.include_router(riders_router)
     app.include_router(dispatch_router)
+    app.include_router(tracking_router)
     if s.eval_hooks_enabled:
         app.include_router(eval_router)
 

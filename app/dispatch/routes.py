@@ -8,6 +8,7 @@ from app.orders.schemas import OrderOut
 from app.orders.service import serialize_order
 from app.riders.routes import own_rider
 from app.security import Principal, current_user
+from app.tracking.events import eta_for
 
 router = APIRouter(prefix="/api", tags=["dispatch"], responses=ERROR_RESPONSES)
 
@@ -46,7 +47,7 @@ async def list_offers(rider_id: str, ctx: Ctx, _: Principal = Depends(own_rider)
 async def accept(rider_id: str, offer_id: str, ctx: Ctx, _: Principal = Depends(own_rider)):
     order, already = await service.accept_offer(ctx, rider_id, offer_id)
     return {"accepted": True, "already_accepted": already, "offer_id": offer_id,
-            "order_id": order["id"], "order": serialize_order(order)}
+            "order_id": order["id"], "order": serialize_order(order, await eta_for(ctx, order))}
 
 
 @router.post("/riders/{rider_id}/offers/{offer_id}/reject", summary="Decline; the next rider is tried")

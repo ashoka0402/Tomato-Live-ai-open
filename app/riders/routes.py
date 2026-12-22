@@ -5,6 +5,7 @@ from app.context import Ctx
 from app.dispatch.service import kick_waiting
 from app.errors import ERROR_RESPONSES, AppError
 from app.security import Principal, require_roles
+from app.tracking.events import publish_rider_location
 
 router = APIRouter(prefix="/api/riders", tags=["riders"], responses=ERROR_RESPONSES)
 
@@ -30,7 +31,8 @@ class PingOut(BaseModel):
 
 @router.post("/{rider_id}/location", response_model=PingOut, summary="GPS ping (send every 5 s)")
 async def ping(rider_id: str, body: PingIn, ctx: Ctx, _: Principal = Depends(own_rider)):
-    came_online, _orders = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
+    came_online, orders = await ctx.locations.record_ping(rider_id, body.lat, body.lng, body.speed_kmph)
+    await publish_rider_location(ctx, rider_id, body.lat, body.lng, orders)
     if came_online:
         await kick_waiting(ctx)
     return PingOut()

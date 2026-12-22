@@ -5,6 +5,7 @@ from app.errors import ERROR_RESPONSES, AppError
 from app.orders import service
 from app.orders.schemas import CreateOrderIn, OrderListOut, OrderOut, StatusIn
 from app.security import Principal, current_user, require_roles
+from app.tracking.events import eta_for
 
 router = APIRouter(prefix="/api/orders", tags=["orders"], responses=ERROR_RESPONSES)
 
@@ -22,7 +23,7 @@ async def create_order(
     order, replayed = await service.create_order(ctx, user.id, idempotency_key, body)
     if replayed:
         response.headers["Idempotent-Replayed"] = "true"
-    return service.serialize_order(order)
+    return service.serialize_order(order, await eta_for(ctx, order))
 
 
 @router.get("", response_model=OrderListOut, summary="My orders (admins see all)")
@@ -40,10 +41,10 @@ async def list_orders(
 async def get_order(order_id: str, ctx: Ctx, user: Principal = Depends(current_user)):
     order = await service.load_order(ctx, order_id)
     await service.authorize_view(ctx, order, user)
-    return service.serialize_order(order)
+    return service.serialize_order(order, await eta_for(ctx, order))
 
 
 @router.post("/{order_id}/status", response_model=OrderOut, summary="Advance or cancel an order")
 async def set_status(order_id: str, body: StatusIn, ctx: Ctx, user: Principal = Depends(current_user)):
     order = await service.change_status(ctx, order_id, body.status, user, body.reason)
-    return service.serialize_order(order)
+    return service.serialize_order(order, await eta_for(ctx, order))
