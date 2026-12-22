@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.admin.routes import router as admin_router
 from app.auth.routes import router as auth_router
 from app.auth.routes import seed_admin
 from app.bootstrap import build_context, close_context
@@ -16,6 +17,7 @@ from app.evalhooks.routes import router as eval_router
 from app.orders.routes import router as orders_router
 from app.payments.routes import router as payments_router
 from app.riders.routes import router as riders_router
+from app.support.routes import router as support_router
 from app.tracking.hub import EventHub
 from app.tracking.routes import router as tracking_router
 from app.worker import Worker
@@ -66,6 +68,8 @@ def create_app() -> FastAPI:
     app.include_router(riders_router)
     app.include_router(dispatch_router)
     app.include_router(tracking_router)
+    app.include_router(support_router)
+    app.include_router(admin_router)
     if s.eval_hooks_enabled:
         app.include_router(eval_router)
 
